@@ -1,0 +1,90 @@
+# Builds only the AniPM extension and publishes it as a one-extension repo
+# on this fork's `repo` branch. Add this URL in AnymeX:
+#   https://raw.githubusercontent.com/<owner>/anime-extensions/repo/index.min.json
+name: Publish AniPM (personal repo)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - 'src/en/anipm/**'
+      - '.github/workflows/anipm_personal.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: anipm-personal
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          java-version: 25
+          distribution: temurin
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # No signingkey.jks exists in a fork, so the build signs with the debug key.
+      - name: Build AniPM
+        run: ./gradlew :src:en:anipm:assembleRelease
+
+      - name: Prepare repo files
+        run: |
+          set -euo pipefail
+          mkdir -p out/apk out/icon
+          apk=$(ls src/en/anipm/build/outputs/apk/release/*.apk | head -n1)
+          python3 - "$apk" <<'PY'
+          import json, shutil, sys
+          from pathlib import Path
+
+          apk = Path(sys.argv[1])
+          info = json.loads(Path("src/en/anipm/build/keiyoushi-source-info.json").read_text())
+          apk_name = apk.name.replace("-release.apk", ".apk")
+          shutil.copy(apk, Path("out/apk") / apk_name)
+          shutil.copy("src/en/anipm/res/mipmap-xxxhdpi/ic_launcher.png",
+                      Path("out/icon") / f"{info['packageName']}.png")
+
+          name = info["name"]
+          if not name.startswith("Aniyomi: "):
+              name = "Aniyomi: " + name
+          entry = {
+              "name": name,
+              "pkg": info["packageName"],
+              "apk": apk_name,
+              "lang": info["sources"][0]["lang"],
+              "code": info["versionCode"],
+              "version": info["versionName"],
+              "nsfw": 0 if info["contentWarning"] == 0 else 1,
+              "torrent": 1 if info["isTorrent"] else 0,
+              "sources": [
+                  {"name": s["name"], "lang": s["lang"], "id": str(s["id"]), "baseUrl": s["baseUrl"]}
+                  for s in info["sources"]
+              ],
+          }
+          Path("out/index.min.json").write_text(json.dumps([entry], separators=(",", ":")))
+          print(json.dumps(entry, indent=2))
+          PY
+
+      - name: Publish to repo branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          git init -q -b repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Publish AniPM from ${GITHUB_SHA::7}"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo
