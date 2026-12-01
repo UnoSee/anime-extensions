@@ -406,7 +406,7 @@ abstract class AniPM :
             // 1) Bootstrap
             val boot = fetchBootstrap(provider, id, epNum, lang)
             val selection = boot.settlarSelection?.takeIf(String::isNotBlank)
-                ?: return emptyList()
+                ?: throw Exception("no stream selection for this episode")
 
             // 2) Exchange selection for a settlar embed token
             val settlar = client.get(
@@ -420,13 +420,13 @@ abstract class AniPM :
                 apiHeaders(),
             ).use { it.parseAs<SettlarSessionDto>() }
             val token = settlar.embedUrl?.toHttpUrl()?.queryParameter("t")
-                ?: return emptyList()
+                ?: throw Exception("no embed token returned")
 
             // 3) Embed session → signed HLS manifest URL & subtitles
             val embed = client.get("$embedApi/api/embed/session?t=$token", embedHeaders)
                 .use { it.parseAs<EmbedSessionDto>() }
             val manifest = embed.source?.takeIf(String::isNotBlank)
-                ?: return emptyList()
+                ?: throw Exception("embed session returned no stream")
 
             val stamps = buildList {
                 boot.skip?.op?.takeIf { it.end > it.start }?.let {
@@ -443,23 +443,29 @@ abstract class AniPM :
                 Track(subUrl, subLabel)
             }
 
-            /*** We route through [SettlarProxy]. */
-            val proxy = getProxy()
+            // The player gets the stream URLs directly: media.settlar.io accepts normal player
+            // user agents (AVPlayer, mpv), and the local proxy can't run on every platform
+            // (e.g. AnymeX on iOS). The proxy is only used to merge segmented subtitles, and
+            // is skipped if it can't start.
+            val streamHeaders = headers.newBuilder()
+                .set("Origin", embedApi)
+                .set("Referer", "$embedApi/")
+                .build()
+            val proxy = runCatching { getProxy() }.getOrNull()
             val vids = playlistUtils.extractFromHls(
-                playlistUrl = proxy.proxyUrl(manifest),
-                referer = embedApi,
-                masterHeaders = headers,
-                videoHeaders = headers,
+                playlistUrl = manifest,
+                referer = "$embedApi/",
+                masterHeaders = streamHeaders,
+                videoHeaders = streamHeaders,
             ).map { video ->
-                val subtitles = video.subtitleTracks.map { track ->
-                    track.copy(url = proxy.subtitleUrl(track.url))
-                }
-                if (subtitles.isNotEmpty()) {
-                    video.copy(subtitleTracks = subtitles)
-                } else {
-                    video
-                }
+                if (proxy == null || video.subtitleTracks.isEmpty()) return@map video
+                video.copy(
+                    subtitleTracks = video.subtitleTracks.map { track ->
+                        track.copy(url = proxy.subtitleUrl(track.url))
+                    },
+                )
             }
+            if (vids.isEmpty()) throw Exception("no streams found in the playlist")
 
             val qualityRank = PREF_QUALITY_VALUES.reversed()
             val sorted = vids.sortedWith(
@@ -478,8 +484,9 @@ abstract class AniPM :
             }
 
             return if (stamps.isEmpty()) marked else marked.map { it.copy(timestamps = stamps) }
-        } catch (_: Exception) {
-            emptyList()
+        } catch (e: Exception) {
+            // Surface the reason in the app instead of silently showing no videos.
+            throw Exception("AniPM: ${e.message ?: e.javaClass.simpleName}", e)
         }
     }
 
